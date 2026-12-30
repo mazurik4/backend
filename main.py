@@ -742,12 +742,18 @@ def list_news():
 
 
 @app.get("/api/news/archive")
-def news_archive():
+def news_archive(fresh: bool = False):
     """
     Усі пости з повним текстом — для сторінок «Наші роботи» на сайті.
     Їх збирає tools/build_news.py у репозиторії сайту (GitHub Actions, кілька разів на день).
+
+    fresh=1 — спочатку забрати пости з Google і лише потім віддати список (не частіше
+    ніж раз на 5 хвилин). Так збірка сайту отримує новий пост з першого разу.
     """
-    _maybe_sync_in_background()
+    if fresh and gbp_configured() and time.time() - _last_sync_at > 300:
+        sync_google_posts()
+    else:
+        _maybe_sync_in_background()
     rows = _news_rows(NEWS_ARCHIVE_LIMIT)
     conn = get_db()
     try:
