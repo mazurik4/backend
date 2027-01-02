@@ -51,6 +51,7 @@ API на FastAPI для сайта [autoworkshop.com.ua](https://autoworkshop.co
 | `ADMIN_KEY` | пароль для админки и просмотра заявок |
 | `GBP_CLIENT_ID`, `GBP_CLIENT_SECRET`, `GBP_REFRESH_TOKEN` | доступ к Google Business Profile API |
 | `GBP_ACCOUNT_ID`, `GBP_LOCATION_ID` | номера аккаунта и точки в Google (только цифры) |
+| `TG_BOT_TOKEN`, `TG_CHAT_ID` | Telegram-бот для заявок: ключ от @BotFather и номер группы (бот отвечает на `/id`) |
 
 Без `GBP_*` бэкенд работает, но новости не обновляются.
 

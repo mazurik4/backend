@@ -16,6 +16,7 @@
 Автодокументация API: http://127.0.0.1:8000/docs
 """
 
+import hashlib
 import io
 import json
 import os
@@ -27,6 +28,7 @@ import urllib.request
 from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import psycopg2
 import psycopg2.extras
@@ -348,13 +350,166 @@ def create_callback(data: CallbackRequest):
             """
             INSERT INTO callback_requests (name, phone, created_at, status, symptom)
             VALUES (%s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (data.name, data.phone, datetime.now().isoformat(timespec="seconds"), "new", data.symptom),
         )
+        request_id = cur.fetchone()[0]
         conn.commit()
     finally:
         release_db(conn)
-    return {"ok": True, "message": "Заявку прийнято"}
+    notified = tg_notify_request(request_id, data.name, data.phone, data.symptom)
+    return {"ok": True, "message": "Заявку прийнято", "notified": notified}
+
+
+@app.get("/api/callback/mode")
+def callback_mode():
+    """Сайт питає, чи ввімкнений бот: якщо так, відвідувачу не треба відкривати Telegram."""
+    return {"bot": tg_ready()}
+
+
+# ---------------------------------------------------------------------------
+# Telegram-бот: заявки з сайту приходять у групу «Заявки» з кнопками.
+# Вмикається двома змінними на Render: TG_BOT_TOKEN (від @BotFather) і TG_CHAT_ID
+# (номер групи: додайте бота в групу і напишіть там /id).
+# ---------------------------------------------------------------------------
+
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+# Секрет вебхука виводиться з токена, щоб не заводити ще одну змінну.
+TG_WEBHOOK_SECRET = hashlib.sha256(("webhook:" + TG_BOT_TOKEN).encode()).hexdigest()
+TG_LIMIT, TG_WINDOW = 20, 600  # не більше 20 повідомлень за 10 хвилин (захист групи від спаму)
+_tg_sent = deque()
+
+
+def tg_ready() -> bool:
+    return bool(TG_BOT_TOKEN and TG_CHAT_ID)
+
+
+def _tg_api(method: str, payload: dict) -> bool:
+    """Виклик Bot API. Помилки не ламають сайт; токен у журнал не потрапляє."""
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/{method}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return bool(json.loads(resp.read().decode("utf-8")).get("ok"))
+    except Exception as exc:
+        print(f"Telegram {method} failed: {type(exc).__name__} {getattr(exc, 'code', '')}")
+        return False
+
+
+def _intl_phone(phone: str) -> str:
+    digits = re.sub(r"\D", "", phone)
+    if len(digits) == 10 and digits.startswith("0"):
+        digits = "38" + digits
+    elif len(digits) == 9:
+        digits = "380" + digits
+    return "+" + digits
+
+
+def _tg_keyboard(request_id: int, phone: str, status: str) -> dict:
+    rows = [[{"text": "Написати в Telegram", "url": f"https://t.me/{_intl_phone(phone)}"}]]
+    buttons = []
+    if status == "new":
+        buttons.append({"text": "Взяв у роботу", "callback_data": f"take:{request_id}"})
+    if status != "done":
+        buttons.append({"text": "Передзвонив", "callback_data": f"called:{request_id}"})
+    if buttons:
+        rows.append(buttons)
+    return {"inline_keyboard": rows}
+
+
+def tg_notify_request(request_id: int, name: str, phone: str, symptom: str) -> bool:
+    if not tg_ready():
+        return False
+    now = time.time()
+    while _tg_sent and now - _tg_sent[0] > TG_WINDOW:
+        _tg_sent.popleft()
+    if len(_tg_sent) >= TG_LIMIT:
+        return False
+    _tg_sent.append(now)
+    text = f"Заявка з сайту №{request_id}\nІм'я: {name[:100]}\nТелефон: {_intl_phone(phone)}"
+    if symptom:
+        text += f"\nСимптом: {symptom}"
+    return _tg_api("sendMessage", {
+        "chat_id": TG_CHAT_ID,
+        "text": text,
+        "reply_markup": _tg_keyboard(request_id, phone, "new"),
+    })
+
+
+def _tg_set_webhook() -> None:
+    base = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")  # Render задає сам
+    if TG_BOT_TOKEN and base:
+        _tg_api("setWebhook", {
+            "url": base + "/api/telegram",
+            "secret_token": TG_WEBHOOK_SECRET,
+            "allowed_updates": ["message", "callback_query"],
+        })
+
+
+threading.Thread(target=_tg_set_webhook, daemon=True).start()
+
+
+def _tg_take(request_id: int, action: str):
+    """Міняє статус заявки. Повертає (phone, новий статус) або None, якщо вже зроблено."""
+    status, allowed = ("in_progress", ("new",)) if action == "take" else ("done", ("new", "in_progress"))
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE callback_requests SET status = %s WHERE id = %s AND status IN %s RETURNING phone",
+            (status, request_id, allowed),
+        )
+        row = cur.fetchone()
+        conn.commit()
+    finally:
+        release_db(conn)
+    return (row[0], status) if row else None
+
+
+@app.post("/api/telegram")
+def telegram_webhook(update: dict, x_telegram_bot_api_secret_token: str = Header(default="")):
+    """Сюди Telegram надсилає команду /id і натискання кнопок під заявками."""
+    if not TG_BOT_TOKEN or x_telegram_bot_api_secret_token != TG_WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    message = update.get("message") or {}
+    if (message.get("text") or "").split("@")[0].strip() == "/id":
+        chat_id = message["chat"]["id"]
+        _tg_api("sendMessage", {"chat_id": chat_id, "text": f"ID цього чату: {chat_id}"})
+        return {"ok": True}
+
+    query = update.get("callback_query")
+    if not query:
+        return {"ok": True}
+    message = query.get("message") or {}
+    chat_id = str((message.get("chat") or {}).get("id", ""))
+    match = re.fullmatch(r"(take|called):(\d+)", query.get("data") or "")
+    if chat_id != TG_CHAT_ID or not match:
+        return {"ok": True}
+
+    action, request_id = match.group(1), int(match.group(2))
+    result = _tg_take(request_id, action)
+    if not result:
+        _tg_api("answerCallbackQuery", {"callback_query_id": query["id"], "text": "Цю заявку вже опрацьовано"})
+        return {"ok": True}
+    phone, status = result
+    who = query.get("from") or {}
+    who_name = " ".join(filter(None, [who.get("first_name"), who.get("last_name")]))
+    label = "Взяв у роботу" if action == "take" else "Передзвонив"
+    stamp = datetime.now(timezone.utc).astimezone(ZoneInfo("Europe/Kyiv")).strftime("%d.%m %H:%M")
+    _tg_api("editMessageText", {
+        "chat_id": chat_id,
+        "message_id": message["message_id"],
+        "text": f"{message.get('text', '')}\n{label}: {who_name}, {stamp}",
+        "reply_markup": _tg_keyboard(request_id, phone, status),
+    })
+    _tg_api("answerCallbackQuery", {"callback_query_id": query["id"]})
+    return {"ok": True}
 
 
 def check_admin_key(x_admin_key: str) -> None:
